@@ -3,8 +3,15 @@ name = "funcaway"
 version = "0.1.0"
 description = "Run Python functions, modules and scripts on another machine, over SSH or in a container"
 readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "u-haru" }]
 requires-python = ">=3.11"
 dependencies = []
+
+[project.urls]
+Repository = "https://github.com/u-haru/funcaway"
+Issues = "https://github.com/u-haru/funcaway/issues"
 
 [project.scripts]
 funcaway = "funcaway.cli:main"

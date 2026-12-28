@@ -32,7 +32,7 @@ my-laptop
 
 The server needs no setup: the first call sends uv if it is missing, builds the environment in `/tmp`, and sends your script with the local modules it imports.
 
-For more examples, see the [examples](examples) directory.
+For more examples, see the [examples](https://github.com/u-haru/funcaway/tree/main/examples) directory.
 
 ## Installation
 
