@@ -33,9 +33,31 @@ jobs:
           podman run -d --init --name debian docker.io/library/python:3.12-slim sleep infinity
       - run: uv run --no-sync pytest  # starts an SSH server in a container of its own
 
-  release:
+  version:
     needs: test
     if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.check.outputs.tag }}
+      released: ${{ steps.check.outputs.released }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
+      - name: Check whether this version is already released
+        id: check
+        run: |
+          tag="v$(uv version --short)"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          if gh release view "$tag" > /dev/null 2>&1; then
+            echo "$tag is already released, nothing to do"
+            echo "released=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  release:  # a job of its own, because its environment asks for approval before the first step
+    needs: version
+    if: needs.version.outputs.released != 'true'
     runs-on: ubuntu-latest
     environment: pypi
     concurrency: release
@@ -47,20 +69,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v10.4.2
-      - name: Check whether this version is already released
-        id: version
-        run: |
-          tag="v$(uv version --short)"
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
-          if gh release view "$tag" > /dev/null 2>&1; then
-            echo "$tag is already released, nothing to do"
-            echo "released=true" >> "$GITHUB_OUTPUT"
-          fi
-      - if: steps.version.outputs.released != 'true'
-        run: uv build
-      - if: steps.version.outputs.released != 'true'
-        run: uv publish --check-url https://pypi.org/simple/
-      - if: steps.version.outputs.released != 'true'
-        run: >
-          gh release create "${{ steps.version.outputs.tag }}" dist/*
+      - run: uv build
+      - run: uv publish --check-url https://pypi.org/simple/
+      - run: >
+          gh release create "${{ needs.version.outputs.tag }}" dist/*
           --target "$GITHUB_SHA" --generate-notes
