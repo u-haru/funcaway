@@ -15,7 +15,7 @@ import threading
 import traceback
 from typing import Any
 
-from . import wire
+from . import aio, wire
 from .api import REGISTRY
 
 SILENCE = 90  # the client pings every 20s; after this long without a byte it is gone
@@ -109,6 +109,8 @@ def main():
                 obj = _find(kind, rest[0], rest[1], script)
                 args, kwargs = wire.loads(parts)
                 value = obj(*args, **kwargs)
+                if inspect.isasyncgen(value):  # of an @asynccontextmanager
+                    value = aio.steps(value)
                 if inspect.isgenerator(value):
                     sid = next(ids)
                     streams[sid] = value

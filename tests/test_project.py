@@ -3,6 +3,7 @@
 import functools
 import re
 import subprocess
+import sys
 import tomllib
 
 import pytest
@@ -293,6 +294,28 @@ def test_what_the_parent_package_imports(tmp_path):
     assert bundle(tmp_path / "pkg/__init__.py").module == "pkg"
 
 
+def test_context_manager_does_nothing_when_called():
+    from contextlib import contextmanager
+
+    @contextmanager
+    def f():
+        yield
+
+    f.__qualname__ = "f"
+    c = remote("no-such-host.invalid")(f)
+    c()
+    with pytest.raises(TypeError, match="async with"):
+        c.submit()
+
+
+def test_plain_async_functions_are_refused():
+    async def f():
+        yield
+
+    with pytest.raises(TypeError, match="asynccontextmanager"):
+        remote("host")(f)
+
+
 @remote
 def here(x):
     return x
@@ -317,3 +340,118 @@ def test_what_on_returns_can_be_pickled():
     assert isinstance(thing, Thing) and x == 3 and m._target.connection.name == "other"
     assert [*inspect.signature(m).parameters] == ["x"] and m.__doc__ == "Doc."
     assert Thing.method.local(thing, 2) == (thing, 2)
+
+
+@pytest.mark.parametrize("kind", ["contextmanager", "asynccontextmanager"])
+def test_context_manager_used_locally(kind):
+    """It is what it would be without @remote, but both `with` and `async with` work."""
+    import asyncio
+    import contextlib
+
+    log = []
+    code = """
+@remote
+@DECORATOR
+DEF f():
+    try: yield 1
+    except KeyError as e: log.append(e)
+    finally: log.append("done")
+""".replace("DECORATOR", kind).replace("DEF", "async def" if kind[0] == "a" else "def")
+    names: dict = {"remote": remote, "log": log, kind: getattr(contextlib, kind), "__name__": __name__}
+    exec(compile(code, __file__, "exec"), names)
+    f, error = names["f"], KeyError("x")
+    with f.local() as x:
+        assert x == 1
+    with f.local():
+        raise error
+
+    async def main():
+        async with f.local() as x:
+            assert x == 1
+        async with f.local():
+            raise error
+
+    asyncio.run(main())
+    assert log == ["done", error, "done"] * 2
+
+
+def test_steps_run_in_one_task():
+    import asyncio
+
+    from funcaway import aio
+
+    async def fails():
+        await asyncio.sleep(0.05)
+        raise KeyError("background")
+
+    async def group(job):
+        async with asyncio.timeout(5), asyncio.TaskGroup() as g:
+            task = g.create_task(job)
+            yield asyncio.current_task()
+            yield asyncio.current_task()
+            await task
+
+    g = aio.steps(group(asyncio.sleep(0)))
+    assert next(g) is next(g) and list(g) == []
+    g = aio.steps(group(fails()))
+    next(g)
+    import time
+
+    time.sleep(0.2)  # it fails while the generator waits
+    with pytest.raises(BaseExceptionGroup) as e:
+        next(g)
+    assert "background" in str(e.value.exceptions)
+
+
+LOCAL = """
+import asyncio, contextvars, os, sys, time
+from contextlib import asynccontextmanager, contextmanager
+from funcaway import remote
+var = contextvars.ContextVar("var", default="outside")
+
+@remote
+@asynccontextmanager
+async def inner():
+    yield 42
+
+@remote
+@asynccontextmanager
+async def outer():
+    with inner.local() as x: yield x + 1
+
+@remote
+@contextmanager
+def sets():
+    token = var.set("inside")
+    try: yield
+    finally: var.reset(token)
+
+async def main():
+    async with sets.local(): assert var.get() == "inside"
+    assert var.get() == "outside"
+
+@remote
+@asynccontextmanager
+async def exits():
+    async def leave(): sys.exit(3)
+    task = asyncio.create_task(leave())
+    yield 1
+    await asyncio.sleep(10)
+
+with outer.local() as x: assert x == 43
+asyncio.run(main())
+try:
+    with exits.local(): time.sleep(0.1)
+except BaseException as e: print("ended", type(e).__name__)
+with inner.local():
+    if not (pid := os.fork()):
+        with inner.local() as x: assert x == 42
+if pid == 0: os._exit(5)  # got out of the parent's block too
+assert os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]) == 5
+"""
+
+
+def test_local_context_managers_do_not_hang(tmp_path):
+    (tmp_path / "a.py").write_text(LOCAL)
+    p = subprocess.run([sys.executable, "a.py"], cwd=tmp_path, capture_output=True, text=True, timeout=10)
+    assert p.returncode == 0 and "ended" in p.stdout, p.stdout + p.stderr

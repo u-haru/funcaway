@@ -444,6 +444,170 @@ if __name__ == "__main__":
     assert run_py(f).stdout == "OK\n"
 
 
+def test_context_manager(tmp_path):
+    f = tmp_path / "with.py"
+    f.write_text(f"""
+import asyncio, os, time
+from contextlib import contextmanager
+from funcaway import remote, ssh
+box = ssh({HOST!r}, identity={KEY!r})
+base = f"/tmp/funcaway-with-{{os.getpid()}}-"
+
+@remote(box)
+@contextmanager
+def serve(path, slow=0.0, bad=""):
+    import os, time
+    time.sleep(slow)
+    if bad == "start": raise ValueError("start")
+    open(path, "w").close()
+    try:
+        yield os.getpid(), 80
+        if bad == "twice": yield
+    finally:
+        time.sleep(0.3)
+        os.unlink(path)
+        if bad == "end": raise ValueError("end")
+
+@remote(box)
+def exists(path): return os.path.exists(path)
+
+def raises(kind, text, f):
+    try: f()
+    except kind as e: assert text in str(e), e
+    else: raise AssertionError(text)
+
+def use(*a, error=None):
+    with serve(*a) as (pid, port):
+        assert pid != os.getpid() and port == 80 and exists(a[0])
+        if error: raise error
+
+async def main():
+    exists("")  # connected
+    ticks = 0
+    async def tick():
+        nonlocal ticks
+        while True: await asyncio.sleep(0.05); ticks += 1
+    t = asyncio.create_task(tick())
+    async with serve(base + "a", 0.5) as (pid, port):
+        assert ticks >= 5 and exists(base + "a")
+        ticks = 0
+    assert ticks >= 3 and not exists(base + "a")
+    try:
+        async with serve(base + "b"): raise KeyError("mine")
+    except KeyError: assert not exists(base + "b")
+    else: raise AssertionError
+    # cancelled while it starts: it gets closed once it has started
+    try: await asyncio.wait_for(serve(base + "c", 1.0).__aenter__(), 0.3)
+    except TimeoutError: pass
+    else: raise AssertionError
+    t.cancel()
+    await asyncio.sleep(2)
+    assert not exists(base + "c")
+
+if __name__ == "__main__":
+    x = base + "x"
+    use(x)
+    assert not exists(x)
+    raises(KeyError, "mine", lambda: use(x, error=KeyError("mine")))
+    assert not exists(x)
+    raises(ValueError, "start", lambda: use(x, 0, "start"))
+    raises(ValueError, "end", lambda: use(x, 0, "end"))
+    raises(RuntimeError, "didn't stop", lambda: use(x, 0, "twice"))
+    assert not exists(x)
+    c = serve(x)
+    with c: pass
+    raises(RuntimeError, "only once", c.__enter__)
+    asyncio.run(main())
+    # the worker is gone: what happened in the block matters more
+    def lost():
+        with serve(x): serve.stop(); raise KeyError("mine")
+    raises(KeyError, "mine", lost)
+    print("OK")
+""")
+    assert run_py(f).stdout == "OK\n"
+
+
+def test_async_context_manager(tmp_path):
+    f = tmp_path / "awith.py"
+    f.write_text(f"""
+import asyncio, os, socket
+from contextlib import asynccontextmanager, contextmanager
+from funcaway import remote, ssh
+box = ssh({HOST!r}, identity={KEY!r})
+path = f"/tmp/funcaway-awith-{{os.getpid()}}"
+
+@remote(box)
+@asynccontextmanager
+async def serve(path, slow=0.0):
+    import asyncio, os
+    async def hello(r, w):
+        w.write(b"hello"); await w.drain(); w.close()
+    server = await asyncio.start_server(hello, "127.0.0.1", 0)
+    open(path, "w").close()
+    try: yield server.sockets[0].getsockname()[1]
+    finally:
+        server.close()
+        await asyncio.sleep(slow)
+        os.unlink(path)
+
+@remote(box)
+def ask(port):
+    with socket.create_connection(("127.0.0.1", port), 5) as s: return s.recv(9)
+@remote(box)
+def exists(path): return os.path.exists(path)
+
+@remote(box)
+@contextmanager
+def nested():
+    yield 1
+@remote(box)
+@asynccontextmanager
+async def inner(): yield 42
+@remote(box)
+@asynccontextmanager
+async def outer():
+    with inner() as x: yield x + 1
+@remote(box)
+def there():  # on the server it is a context manager of either kind too
+    async def main():
+        async with nested() as x: return x
+    return asyncio.run(main())
+
+class C:
+    def __init__(self, a): self.a = a
+    @remote
+    @contextmanager
+    def held(self, x): yield self.a - x
+
+async def main():
+    async with serve(path) as port:
+        assert await asyncio.to_thread(ask, port) == b"hello" and exists(path)
+    assert not exists(path)
+    # cancelled while it cleans up: that still finishes first
+    async def use():
+        async with serve(path, 0.7): leaving.set()
+    leaving = asyncio.Event()
+    t = asyncio.create_task(use())
+    await leaving.wait()
+    await asyncio.sleep(0.1)
+    t.cancel()
+    try: await t
+    except asyncio.CancelledError: pass
+    else: raise AssertionError
+    assert not exists(path)
+
+if __name__ == "__main__":
+    with serve(path) as port: assert ask(port) == b"hello"
+    assert not exists(path)
+    asyncio.run(main())
+    assert there() == 1
+    with outer() as x: assert x == 43
+    with C(5).held.on(box)(2) as x: assert x == 3
+    print("OK")
+""")
+    assert run_py(f).stdout == "OK\n"
+
+
 def remote_script(path, body, options=""):
     path.write_text(
         "import gc, os, signal, subprocess, sys, time\nfrom funcaway import api, remote, ssh, wire\n"

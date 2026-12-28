@@ -108,6 +108,22 @@ ask.local(x)   # run it here
 ask.stop()     # stop what this file has running on the server
 ```
 
+## Context managers
+
+```python
+@remote("user@gpu-server")
+@contextmanager  # or @asynccontextmanager
+def serve():
+    p = subprocess.Popen(["python3", "-m", "http.server", "8000"])
+    try:
+        yield 8000
+    finally:
+        p.terminate()
+
+with serve() as port:  # or async with
+    ...
+```
+
 ## Notes
 
 - Put your main code inside `if __name__ == "__main__":`. The server imports your script, so code outside the guard would also run there.
@@ -115,4 +131,5 @@ ask.stop()     # stop what this file has running on the server
 - Dependencies come from the script's `# /// script` block or the nearest `pyproject.toml`, and from the lock file if there is one. Packages with `path = ` in `[tool.uv.sources]` are sent too.
 - On the server every `@remote` function just runs where it is called, whatever host its decorator names.
 - Files written on the server stay there.
+- An exception inside a `with` block is not passed to the function on the server, which only runs its `finally`.
 - Only connect to servers you trust.

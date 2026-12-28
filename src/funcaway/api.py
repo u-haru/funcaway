@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import atexit
 import collections
 import contextlib
@@ -16,16 +17,19 @@ import types
 from collections.abc import Callable, Iterator
 from concurrent.futures import Future
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Generic, ParamSpec, TypeVar, cast, overload
+from typing import TYPE_CHECKING, Any, Generic, ParamSpec, Protocol, TypeVar, cast, overload
 
-from . import wire
+from . import aio, wire
 from .connection import Connection, parse
 
 if TYPE_CHECKING:
+    from contextlib import _AsyncGeneratorContextManager, _GeneratorContextManager
+
     from .project import Bundle
 
 P = ParamSpec("P")
 R = TypeVar("R")
+T = TypeVar("T")
 WORKER = "FUNCAWAY_WORKER" in os.environ  # true on the server, where decorated functions just run
 REGISTRY: dict[tuple[str, str], Callable] = {}  # there: (module, qualified name) -> function
 
@@ -197,6 +201,13 @@ class _Stream(Iterator):
                 self._worker.close()
                 raise
 
+    def finish(self) -> None:
+        """Close the generator, wait until it has cleaned up, and raise what that raised."""
+        if self._open and os.getpid() == self._pid:
+            self._open = False
+            w = self._worker
+            w.result(w.wait(w.request("close", self._sid)))
+
     def _abandon(self) -> bool:
         # Do not send anything here: the garbage collector can get us here at any moment, even while this very
         # thread sends something. Nor is it for a forked child to close its parent's stream.
@@ -307,6 +318,155 @@ def _chain(c: _Worker, raw: Future) -> Future:
     return out
 
 
+def _in_thread(f: Callable[[], T]) -> asyncio.Future[T]:
+    """Like asyncio.to_thread, but if the caller is cancelled, asyncio.run does not wait for the thread at the end."""
+    out: Future[T] = Future()
+    out.set_running_or_notify_cancel()
+
+    def run():
+        try:
+            out.set_result(f())
+        except BaseException as e:
+            out.set_exception(e)
+
+    threading.Thread(target=run, daemon=True).start()
+    return asyncio.wrap_future(out)
+
+
+async def _to_the_end(f: Callable[[], T]) -> T:
+    """Run `f` in a thread, and stay until it is done even if cancelled, as `with` would."""
+    done = _in_thread(f)
+    cancelled = None
+    while not done.done():
+        try:
+            await asyncio.wait([done])
+        except asyncio.CancelledError as e:
+            cancelled = e
+    if cancelled:
+        raise cancelled from done.exception()
+    return done.result()
+
+
+class RemoteContext(Generic[T]):
+    """What a `@contextmanager` or `@asynccontextmanager` function decorated with `@remote` returns.
+
+    Either works in both `with` and `async with`.
+
+    Entering connects and runs the function up to its `yield`. Leaving waits until the rest has run. An exception
+    inside the `with` block is not passed on: the function is closed there, which runs its `finally`.
+    """
+
+    def __init__(self, start: Callable[[], Any]):
+        self._start: Callable[[], Any] | None = start
+        self._stream: _Stream | None = None
+
+    def __enter__(self) -> T:
+        start, self._start = self._start, None
+        if start is None:
+            raise RuntimeError("this can be entered only once; call the function again")
+        stream = start()
+        try:
+            value = next(stream)
+        except StopIteration:
+            raise RuntimeError("generator didn't yield") from None
+        self._stream = stream
+        return value
+
+    def __exit__(self, kind, error, traceback) -> bool | None:
+        stream, self._stream = self._stream, None
+        if stream is None or os.getpid() != stream._pid:  # a forked child leaves its parent's alone
+            return
+        if kind is None:
+            try:
+                next(stream)
+            except StopIteration:
+                return
+            stream.finish()
+            raise RuntimeError("generator didn't stop")
+        try:
+            stream.finish()
+        except ConnectionError:
+            if stream._worker.alive:
+                raise
+            # else nothing is left to clean up, and `error` says more
+
+    async def __aenter__(self) -> T:
+        lock, entered, cancelled = threading.Lock(), False, False
+
+        def leave():
+            with contextlib.suppress(Exception, asyncio.CancelledError):  # nobody is waiting for it any more
+                self.__exit__(asyncio.CancelledError, None, None)
+
+        def enter() -> T:
+            nonlocal entered
+            value = self.__enter__()
+            with lock:
+                entered = True
+                late = cancelled
+            if late:
+                leave()
+            return value
+
+        try:
+            return await _in_thread(enter)
+        except asyncio.CancelledError:
+            with lock:
+                cancelled = True
+                late = entered
+            if late:  # it was ready, but the value did not get here
+                await _to_the_end(leave)
+            raise
+
+    async def __aexit__(self, kind, error, traceback) -> bool | None:
+        return await _to_the_end(lambda: self.__exit__(kind, error, traceback))
+
+
+class _LocalContext(RemoteContext[T]):
+    """The same when the function runs right here. It behaves as without `@remote`, but works in both as well.
+
+    A plain one runs in the thread of the event loop even in `async with`, because it may set context variables.
+    """
+
+    def __init__(self, original: Any):
+        self._original: Any = original
+        self._async = hasattr(original, "__aenter__")
+
+    def __enter__(self) -> T:
+        if self._async:
+            agen: Any = self._original.gen
+            self._original = cast(Any, contextlib.contextmanager(lambda: aio.steps(agen))())
+        return self._original.__enter__()
+
+    def __exit__(self, kind, error, traceback) -> bool | None:
+        return self._original.__exit__(kind, error, traceback)
+
+    async def __aenter__(self) -> T:
+        return await self._original.__aenter__() if self._async else self.__enter__()
+
+    async def __aexit__(self, kind, error, traceback) -> bool | None:
+        if self._async:
+            return await self._original.__aexit__(kind, error, traceback)
+        return self.__exit__(kind, error, traceback)
+
+
+@contextlib.contextmanager
+def _context():
+    yield
+
+
+@contextlib.asynccontextmanager
+async def _async_context():
+    yield
+
+
+def _generator(f: Callable) -> Callable | None:
+    """The function that `@contextmanager` or `@asynccontextmanager` made `f` from, or None if they did not."""
+    # Everything one of them returns shares one code object.
+    if getattr(f, "__code__", None) in [cast(types.FunctionType, c).__code__ for c in (_context, _async_context)]:
+        return cast(Any, f).__wrapped__
+    return None
+
+
 def _qualname(f: Callable) -> str:
     return cast(types.FunctionType, f).__qualname__
 
@@ -330,7 +490,10 @@ class Remote(Generic[P, R]):
         target = self._there()
         if target is None:
             return self.local(*args, **kwargs)
-        return cast(R, target.call(None, self._name, (*self._bound, *args), kwargs))
+        every = (*self._bound, *args)
+        if _generator(self._f):
+            return cast(R, RemoteContext(lambda: target.call(None, self._name, every, kwargs)))
+        return cast(R, target.call(None, self._name, every, kwargs))
 
     def on(self, target: Connection | str) -> Remote[P, R]:
         """The same function with the same options, but running on `target`. This one does not change."""
@@ -343,6 +506,8 @@ class Remote(Generic[P, R]):
     def submit(self, *args: P.args, **kwargs: P.kwargs) -> Future[R]:
         """Start the call without waiting for it. The worker runs calls one after another."""
         target = self._there()
+        if _generator(self._f):
+            raise TypeError(f"{self._name} is a context manager: use it in `with` or `async with`")
         if target is not None:
             return _chain(*target.submit(None, self._name, (*self._bound, *args), kwargs))
         fut: Future[R] = Future()
@@ -354,7 +519,8 @@ class Remote(Generic[P, R]):
 
     def local(self, *args: P.args, **kwargs: P.kwargs) -> R:
         """Run it on this machine."""
-        return cast(Any, self._f)(*self._bound, *args, **kwargs)
+        result = cast(Any, self._f)(*self._bound, *args, **kwargs)
+        return cast(R, _LocalContext(result)) if _generator(self._f) else result
 
     def stop(self) -> bool:
         """Stop everything this function's file has running on the server, whichever client started it.
@@ -395,6 +561,23 @@ class Remote(Generic[P, R]):
         return self._made or self._name
 
 
+class _Decorator(Protocol):
+    @overload
+    def __call__(self, f: Callable[P, _GeneratorContextManager[T]], /) -> Remote[P, RemoteContext[T]]: ...
+    @overload
+    def __call__(self, f: Callable[P, _AsyncGeneratorContextManager[T]], /) -> Remote[P, RemoteContext[T]]: ...
+    @overload
+    def __call__(self, f: Callable[P, R], /) -> Remote[P, R]: ...
+
+
+@overload
+def remote(target: Callable[P, _GeneratorContextManager[T]], /) -> Remote[P, RemoteContext[T]]: ...
+
+
+@overload
+def remote(target: Callable[P, _AsyncGeneratorContextManager[T]], /) -> Remote[P, RemoteContext[T]]: ...
+
+
 @overload
 def remote(target: Callable[P, R], /) -> Remote[P, R]: ...
 
@@ -408,7 +591,7 @@ def remote(
     include=(),
     python: str | None = None,
     env: dict[str, Any] | None = None,
-) -> Callable[[Callable[P, R]], Remote[P, R]]: ...
+) -> _Decorator: ...
 
 
 def remote(target: Any = None, *, deps=(), groups=(), include=(), python=None, env=None) -> Any:
@@ -424,14 +607,20 @@ def remote(target: Any = None, *, deps=(), groups=(), include=(), python=None, e
 
     The function gains `.on(target)`, which returns it for another target, `.submit(...)`, which returns a Future,
     `.local(...)`, which runs it here, and `.stop()`.
+
+    With `@contextmanager` or `@asynccontextmanager` right below, use what it returns in `with` or `async with`.
     """
 
     def decorate(f: Callable[P, R]) -> Remote[P, R]:
         original, name = inspect.unwrap(f), _qualname(f)
-        if inspect.iscoroutinefunction(original) or inspect.isasyncgenfunction(original):
-            raise TypeError("async functions are not supported; use .submit() to avoid blocking")
+        if (inspect.iscoroutinefunction(original) or inspect.isasyncgenfunction(original)) and not _generator(f):
+            raise TypeError(
+                "async functions are not supported, except with @asynccontextmanager right below @remote;"
+                " use .submit() to avoid blocking"
+            )
         if WORKER:
-            REGISTRY[f.__module__, name] = f
+            # The client enters and leaves a context manager by stepping through its generator.
+            REGISTRY[f.__module__, name] = _generator(f) or f
             return Remote(f, None)
         inner = f
         while inner is not None:

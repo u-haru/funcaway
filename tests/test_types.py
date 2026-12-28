@@ -24,6 +24,30 @@ s: str = g.on("host")(1) + h.on("host")(1)
 t: Future[str] = h.on("host").submit(1)
 g.on("host")("wrong")
 
+from collections.abc import Generator
+from contextlib import contextmanager
+
+@remote
+@contextmanager
+def c(a: int) -> Generator[str]: yield ""
+
+@remote(deps=["six"])
+@contextmanager
+def d(a: int) -> Generator[str]: yield ""
+
+async def use():
+    with c.on("host")(1) as u, d.on("host")(1) as v: w: str = u + v
+    async with c.on("host")(1) as u, d.on("host")(1) as v: w: str = u + v
+    async with d.on("host")(1) as u: n: int = u
+    async with e(1) as u, e.local(1) as v: w: str = u + v
+
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
+
+@remote(deps=["six"])
+@asynccontextmanager
+async def e(a: int) -> AsyncGenerator[str]: yield ""
+
 class C:
     @remote
     def m(self, a: int) -> str: return ""
@@ -42,4 +66,4 @@ def test_signature_is_kept(tmp_path):
         text=True,
     )
     errors = [line for line in p.stdout.splitlines() if line.startswith("t.py:")]
-    assert [e.split(":")[1] for e in errors] == ["10", "20", "27"], p.stdout + p.stderr
+    assert [e.split(":")[1] for e in errors] == ["10", "20", "36", "51"], p.stdout + p.stderr
