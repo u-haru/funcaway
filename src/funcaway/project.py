@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import ast
+import builtins
+import dis
 import hashlib
 import importlib.util
 import io
@@ -12,7 +14,9 @@ import platform
 import re
 import sys
 import tarfile
+import tokenize
 import tomllib
+import types
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -155,6 +159,78 @@ def _imports(path: Path, top: Path, roots: list[Path], seen: set[Path]) -> None:
                     absolute([*base, a.name])
 
 
+def function_source(file: Path, f: types.FunctionType) -> str:
+    """A module with nothing but `f`, without its decorators and on the same lines as in `file`.
+
+    Raises TypeError if `f` needs anything else from there.
+    """
+    name = f.__qualname__
+    with tokenize.open(file) as h:
+        text = h.read()
+    for node in ast.walk(ast.parse(text, str(file))):
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef) and node.name == name:
+            if f.__code__.co_firstlineno == min(n.lineno for n in (node, *node.decorator_list)):
+                break
+    else:
+        raise TypeError(f"{name}: isolated=True needs a function defined with def at the top level of a file")
+    source = ast.get_source_segment(text, node)
+    assert source
+    line = text.split("\n")[node.lineno - 1]
+    indent = line[: len(line) - len(line.lstrip())]
+    # Annotations are not evaluated, so they may name anything.
+    head = "from __future__ import annotations" + "\n" * max(node.lineno - 2, 1)
+    source = f"{head}{'if 1:' if indent else ''}\n{indent}{source}\n"
+    read, maybe, there = _names(compile(source, str(file), "exec", dont_inherit=True))
+    # A name the script gives a meaning of its own is from outside even if there is a builtin called the same.
+    _, _, here = _names(compile(text, str(file), "exec", dont_inherit=True), nested=False)
+    here = (here | {*f.__globals__}) - {n for n, v in vars(builtins).items() if f.__globals__.get(n) is v}
+    there |= {*dir(builtins)} - {"__doc__"}  # that of the script is not sent
+    # What Python gives every module.
+    given = {"__name__", "__file__", "__package__", "__loader__", "__spec__", "__builtins__", "__annotations__"}
+    given |= {"__conditional_annotations__", name}
+    if missing := sorted({n for n in read - given if n in here or n not in there} | (maybe & here - given)):
+        raise TypeError(
+            f"{name}: isolated=True sends only this function, but it uses {', '.join(missing)} from outside;"
+            " import or define that inside it, or pass it as an argument"
+        )
+    return source
+
+
+def _names(module: types.CodeType, nested=True) -> tuple[set[str], set[str], set[str]]:
+    """The global names that the code reads, those it reads unless a class sets them first, and those it sets.
+
+    Without `nested`, not in functions and classes.
+    """
+    read: set[str] = set()
+    maybe: set[str] = set()
+    known: set[str] = set()
+
+    def visit(code: types.CodeType) -> None:
+        # In the body of a class a name is global until it is set. That is certain only before any branch.
+        certain: set[str] = set()
+        inside = {i.argval for i in dis.get_instructions(code) if i.opname == "STORE_NAME" and code is not module}
+        straight = not code.co_exceptiontable
+        for i in dis.get_instructions(code):
+            if i.opname in ("LOAD_GLOBAL", "LOAD_FROM_DICT_OR_GLOBALS"):
+                read.add(i.argval)
+            elif i.opname == "LOAD_NAME" and i.argval not in certain:
+                (maybe if i.argval in inside else read).add(i.argval)
+            elif i.opname == "STORE_GLOBAL" or (i.opname == "STORE_NAME" and code is module):
+                known.add(i.argval)
+            elif i.opname == "STORE_NAME" and straight:
+                certain.add(i.argval)
+            elif i.opname == "DELETE_NAME":
+                certain.discard(i.argval)
+            elif i.opcode in dis.hasjrel or i.opcode in dis.hasjabs:
+                straight = False
+        for c in code.co_consts if nested else ():
+            if isinstance(c, types.CodeType):
+                visit(c)
+
+    visit(module)
+    return read, maybe, known
+
+
 def tar(files: dict[str, bytes], executable: set[str]) -> bytes:
     b = io.BytesIO()
     with tarfile.open(fileobj=b, mode="w:gz", compresslevel=1) as tf:
@@ -224,23 +300,32 @@ def bundle(
     groups=(),
     include=(),
     python: str | None = None,
+    isolated: tuple[str, str] | None = None,
 ) -> Bundle:
     """Describe what to send to run `file` (or, without one, importable `modules` found from `cwd`).
 
     The environment comes from the first of: a PEP 723 block in `file`, one in `main` (the script
     being run), the nearest pyproject.toml, or just `deps`.
+
+    `isolated`, the name and source of a function, is sent in place of `file` and all it imports, and then the
+    environment is just `deps`.
     """
+    if isolated and groups:
+        raise ValueError("groups= cannot be combined with isolated=True; use deps=")
     file = file and file.resolve()
-    start = _package_root(file, name) if file else (cwd or Path.cwd()).resolve()
+    if file and isolated:
+        start = file.parent
+    else:
+        start = _package_root(file, name) if file else (cwd or Path.cwd()).resolve()
     script = meta = project = None
-    for f in (file, main and main.resolve()):
+    for f in (file, main and main.resolve()) if not isolated else ():
         if f and f.is_file() and f.suffix == ".py" and (meta := script_block(f)) is not None:
             script = f
             break
     if script:
         base = start if script.is_relative_to(start) else script.parent
     else:
-        project = _find_project(start)
+        project = None if isolated else _find_project(start)
         base = project or start
     if file and not file.is_relative_to(base):
         raise ValueError(f"{file} is outside {base}, the directory that would be sent")
@@ -286,8 +371,10 @@ def bundle(
     key = [(n, _lock_key(data) if locked and n.endswith(".lock") else data) for n, data in sorted(spec.items())]
 
     roots = list(dict.fromkeys(d for d in (start, base, base / "src") if d.is_dir() and d.is_relative_to(base)))
+    if isolated:
+        roots = []
     files: set[Path] = set()
-    if file:
+    if file and not isolated:
         _imports(file, base, roots, files)
     for wanted in modules:
         for r in roots:
@@ -306,12 +393,14 @@ def bundle(
             raise FileNotFoundError(f"include pattern {pattern!r} matches nothing in {base}")
         for f in found:
             _imports(f, base, roots, files)
-    if file:  # packages that contain it
+    if file and not isolated:  # packages that contain it
         d = file.parent
         while (d / "__init__.py").is_file():
             _imports(d / "__init__.py", base, roots, files)
             d = d.parent
     src = {f.relative_to(base).as_posix(): f.read_bytes() for f in files if f.is_relative_to(base)}
+    if file and isolated:
+        src[file.name] = isolated[1].encode()
     executable |= {n for n in src if os.access(base / n, os.X_OK)}
     for f in Path(__file__).parent.glob("*.py"):
         src[f".funcaway/funcaway/{f.name}"] = f.read_bytes()
@@ -323,7 +412,7 @@ def bundle(
             parts.pop()
         # The name it would be imported by, unless that is impossible (`my-script.py`) or taken (`queue.py`).
         importable = all(p.isidentifier() for p in parts) and parts[0] not in sys.stdlib_module_names
-        module = ".".join(parts) if importable else SCRIPT
+        module = ".".join(parts) if importable and not isolated else SCRIPT
     return Bundle(
         base=base,
         label=str(file or " ".join(modules)),
@@ -334,7 +423,7 @@ def bundle(
         sync=sync,
         executable=executable,
         module=module,
-        variant=(tuple(modules), tuple(include)),
+        variant=(tuple(modules), tuple(include), *(isolated or ())[:1]),
         path=[".funcaway", *(r.relative_to(base).as_posix() for r in roots)],
         file=file.relative_to(base).as_posix() if file else None,
     )

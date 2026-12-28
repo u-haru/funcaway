@@ -99,6 +99,7 @@ funcaway clean user@gpu-server            # delete unused environments and sourc
     include=["data/*.txt"], # more files to send
     python="3.12",          # Python version on the server
     env={"KEY": "value"},   # environment variables
+    isolated=True,          # send only this function, and install only deps
 )
 ```
 
@@ -131,5 +132,6 @@ with serve() as port:  # or async with
 - Dependencies come from the script's `# /// script` block or the nearest `pyproject.toml`, and from the lock file if there is one. Packages with `path = ` in `[tool.uv.sources]` are sent too.
 - On the server every `@remote` function just runs where it is called, whatever host its decorator names.
 - Files written on the server stay there.
+- An `isolated` function must import what it uses itself, and cannot use anything else from the script.
 - An exception inside a `with` block is not passed to the function on the server, which only runs its `finally`.
 - Only connect to servers you trust.

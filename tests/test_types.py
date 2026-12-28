@@ -31,7 +31,7 @@ from contextlib import contextmanager
 @contextmanager
 def c(a: int) -> Generator[str]: yield ""
 
-@remote(deps=["six"])
+@remote(isolated=True)
 @contextmanager
 def d(a: int) -> Generator[str]: yield ""
 

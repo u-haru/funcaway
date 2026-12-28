@@ -444,7 +444,52 @@ if __name__ == "__main__":
     assert run_py(f).stdout == "OK\n"
 
 
-def test_context_manager(tmp_path):
+def test_isolated_function(tmp_path):
+    f = tmp_path / "iso.py"
+    f.write_text(f"""# /// script
+# dependencies = ["six==1.16.0"]
+# ///
+from funcaway import remote, ssh
+SECRET = "hunter" + "2"
+box = ssh({HOST!r}, identity={KEY!r})
+
+@remote(isolated=True)
+def look(a: SECRET = 1):
+    import importlib.util, pathlib
+    global calls
+    try: calls += 1
+    except NameError: calls = 1
+    files = [p for p in pathlib.Path(__file__).parent.rglob("*.py") if ".funcaway" not in p.parts]
+    clean = "hun" + "ter" not in files[0].read_text()
+    return calls, a, len(files), clean, importlib.util.find_spec("six") is None
+
+@remote(box, isolated=True, deps=["six==1.17.0"])
+def six():
+    import six
+    return six.__version__
+
+@remote(box, isolated=True)
+def fail(): raise ValueError("no")
+
+@remote(box, isolated=True)
+def count(n): yield from range(n)
+
+if __name__ == "__main__":
+    assert look.on(box)() == (1, 1, 1, True, True)
+    assert look.on(box)(a=2)[:2] == (2, 2)
+    assert six() == "1.17.0"
+    try: fail()
+    except ValueError as e:
+        line = fail.__wrapped__.__code__.co_firstlineno + 1
+        assert __file__ in str(e.__cause__) and f"line {{line}}," in str(e.__cause__), e.__cause__
+    assert list(count(3)) == [0, 1, 2]
+    print("OK")
+""")
+    assert run_py(f).stdout == "OK\n"
+
+
+@pytest.mark.parametrize("options", ["", ", isolated=True"])
+def test_context_manager(tmp_path, options):
     f = tmp_path / "with.py"
     f.write_text(f"""
 import asyncio, os, time
@@ -453,7 +498,7 @@ from funcaway import remote, ssh
 box = ssh({HOST!r}, identity={KEY!r})
 base = f"/tmp/funcaway-with-{{os.getpid()}}-"
 
-@remote(box)
+@remote(box{options})
 @contextmanager
 def serve(path, slow=0.0, bad=""):
     import os, time
@@ -536,7 +581,7 @@ from funcaway import remote, ssh
 box = ssh({HOST!r}, identity={KEY!r})
 path = f"/tmp/funcaway-awith-{{os.getpid()}}"
 
-@remote(box)
+@remote(box, isolated=True)
 @asynccontextmanager
 async def serve(path, slow=0.0):
     import asyncio, os

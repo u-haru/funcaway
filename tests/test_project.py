@@ -294,6 +294,71 @@ def test_what_the_parent_package_imports(tmp_path):
     assert bundle(tmp_path / "pkg/__init__.py").module == "pkg"
 
 
+def isolated(tmp_path, code):
+    f = tmp_path / "iso.py"
+    f.write_text("from funcaway import remote\nimport os\nOUT = 1\n" + code)
+    names: dict = {"__name__": "iso"}
+    exec(compile(f.read_text(), str(f), "exec"), names)
+    return names["f"]._target.bundle(None)
+
+
+def test_isolated_sends_only_the_function(tmp_path):
+    (tmp_path / "pyproject.toml").write_text('[project]\nname = "x"\nversion = "1"\ndependencies = ["numpy"]\n')
+    code = (
+        'KEY = "secret"\n@remote(isolated=True, env={"K": KEY}, deps=["six"])  # secret\n'
+        "def f(x: OUT = 'é'): return [f, x, __file__]  # secret\nafter = KEY\n"
+    )
+    b = isolated(tmp_path, code)
+    assert sent(b) == {"iso.py"} and b.path == [".funcaway"]
+    source = b.src["iso.py"].decode()
+    assert "secret" not in source and "KEY" not in source and "OUT = 1" not in source
+    assert source.splitlines()[5].startswith("def f(")  # tracebacks show the right line
+    assert b"six" in b.spec["_funcaway_env.py"] and b"numpy" not in b.spec["_funcaway_env.py"]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "    import os\n    return os.sep",
+        "    global n\n    n = 1\n    return n",
+        "    class A:\n        x = 1\n        y = x\n    return [A.y for _ in range(3) if A]",
+        "    x = 1\n    def g(): return x + len('')\n    return g()",
+        '    return """\nOUT"""',
+    ],
+)
+def test_isolated_accepts_what_is_complete(tmp_path, body):
+    b = isolated(tmp_path, f"@remote(isolated=True)\ndef f():\n{body}\n")
+    names: dict = {"__name__": "there"}
+    exec(b.src["iso.py"], names)
+    names["f"]()
+    indented = body.replace("\n    ", "\n        ").replace("    ", "        ", 1)
+    b = isolated(tmp_path, f"if True:\n    @remote(isolated=True)\n    def f():\n{indented}\n")
+    exec(b.src["iso.py"], names)
+    names["f"]()
+
+
+@pytest.mark.parametrize(
+    "code, error",
+    [
+        ("def f(): return os.sep", "uses os from outside"),
+        ("def f(x=OUT): pass", "uses OUT from outside"),
+        ("def f():\n    def g(): return [OUT for _ in os.sep]\n    return g", "uses OUT, os from outside"),
+        ("def f():\n    class A:\n        x = OUT", "uses OUT from outside"),
+        ("@__import__('functools').cache\ndef f(): pass", "sends no decorators"),
+    ],
+)
+def test_isolated_refuses_what_is_not(tmp_path, code, error):
+    with pytest.raises(TypeError, match=error):
+        isolated(tmp_path, f"@remote(isolated=True)\n{code}\n")
+    with pytest.raises(ValueError, match="groups="):
+        isolated(tmp_path, "@remote(isolated=True, groups=['x'])\ndef f(): pass\n")
+
+
+def test_isolated_context_manager(tmp_path):
+    code = "import contextlib\n@remote(isolated=True)\n@contextlib.contextmanager\ndef f(): yield 1\n"
+    assert "contextlib" not in isolated(tmp_path, code).src["iso.py"].decode()
+
+
 def test_context_manager_does_nothing_when_called():
     from contextlib import contextmanager
 
@@ -306,6 +371,33 @@ def test_context_manager_does_nothing_when_called():
     c()
     with pytest.raises(TypeError, match="async with"):
         c.submit()
+
+
+@pytest.mark.parametrize(
+    "code, error",
+    [
+        ("from math import fsum as sum\nBODY    return sum([])", "uses sum from outside"),
+        ("BODY    return sum([])\ndef sum(x): pass", "uses sum from outside"),  # defined later
+        ("__version__ = '1'\nBODY    return __version__", "uses __version__ from outside"),
+        ("BODY    return __version__", "uses __version__ from outside"),
+        ("BODY    return __doc__", "uses __doc__ from outside"),
+        ("n = 0\nBODY    global n\n    n += 1", "uses n from outside"),
+        ("from math import prod as sum\nBODY    class A:\n        sum = sum([2, 3])", "uses sum from outside"),
+        ("n = 0\nBODY    class A:\n        if f: n = 1\n        m = n", "uses n from outside"),
+        ("n = 0\nBODY    class A:\n        try: n = f.x\n        except Exception: pass\n        m = n", "uses n from"),
+        ("n = 0\nBODY    class A:\n        n = 1\n        del n\n        m = n", "uses n from outside"),
+    ],
+)
+def test_isolated_refuses_names_with_another_meaning_there(tmp_path, code, error):
+    with pytest.raises(TypeError, match=error):
+        isolated(tmp_path, code.replace("BODY", "@remote(isolated=True)\ndef f():\n"))
+
+
+def test_isolated_accepts_builtins_and_module_names(tmp_path):
+    body = "    class A:\n        x: int = 1\n    return sum([A.x]), __name__, __file__, f, input"
+    isolated(tmp_path, f"input = input\n@remote(isolated=True)\ndef f():\n{body}\n")
+    body = "    class A:\n        n = 1\n        m = n\n        sum = sum([m])\n        if m: k = 1\n        j = k"
+    isolated(tmp_path, f"n = 0\n@remote(isolated=True)\ndef f():\n{body}\n")
 
 
 def test_plain_async_functions_are_refused():

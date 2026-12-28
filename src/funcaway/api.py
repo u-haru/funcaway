@@ -296,7 +296,9 @@ class _Target:
     def submit(self, module: str | None, name: str, args, kwargs) -> tuple[_Worker, Future]:
         parts = wire.dumps((args, kwargs))
         c = self.connect()
-        return c, c.request("attribute" if module else "call", module or c.bundle.module, name, parts=parts)
+        # What is sent of an isolated function has no decorator that would register it there.
+        kind = "attribute" if module or self.options.get("isolated") else "call"
+        return c, c.request(kind, module or c.bundle.module, name, parts=parts)
 
     def call(self, module, name, args, kwargs):
         c, fut = self.submit(module, name, args, kwargs)
@@ -591,10 +593,11 @@ def remote(
     include=(),
     python: str | None = None,
     env: dict[str, Any] | None = None,
+    isolated: bool = False,
 ) -> _Decorator: ...
 
 
-def remote(target: Any = None, *, deps=(), groups=(), include=(), python=None, env=None) -> Any:
+def remote(target: Any = None, *, deps=(), groups=(), include=(), python=None, env=None, isolated=False) -> Any:
     """Make a function run on `target`. The rest of the script stays on this machine.
 
     Without a target, as in `@remote` or `@remote(deps=[...])`, choose one for each call: `f.on("user@host")(x)`.
@@ -604,6 +607,8 @@ def remote(target: Any = None, *, deps=(), groups=(), include=(), python=None, e
     include  glob patterns of more files to send; imported local modules are found on their own
     python   Python version for the server, if the script or project should not decide
     env      environment variables, set before the script is loaded
+    isolated send the source of this function and nothing else of the script, which is not imported there. The
+             environment has only `deps`. The function must import what it needs itself
 
     The function gains `.on(target)`, which returns it for another target, `.submit(...)`, which returns a Future,
     `.local(...)`, which runs it here, and `.stop()`.
@@ -630,9 +635,18 @@ def remote(target: Any = None, *, deps=(), groups=(), include=(), python=None, e
         if "<locals>" in name:
             raise TypeError(f"{name}: only module-level functions can run remotely")
         file = Path(inspect.getfile(original)).resolve()
-        return Remote(
-            f, _Target(target, file, f.__module__, deps=deps, groups=groups, include=include, python=python, env=env)
-        )
+        options: dict[str, Any] = {"deps": deps, "groups": groups, "include": include, "python": python}
+        if isolated:
+            from .project import function_source
+
+            plain = _generator(f) or f
+            if not inspect.isfunction(plain) or plain is not original:
+                raise TypeError(
+                    f"{name}: isolated=True sends no decorators;"
+                    " only @contextmanager or @asynccontextmanager can be below @remote"
+                )
+            options["isolated"] = name, function_source(file, plain)
+        return Remote(f, _Target(target, file, f.__module__, env=env, **options))
 
     if callable(target):  # a bare @remote
         f, target = target, None
