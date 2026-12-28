@@ -33,7 +33,9 @@ jobs:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v10.4.2
       - run: uv sync --locked --python 3.14
-      - run: uv run --no-sync ty check src
+      - run: >  # without what the server runs
+          uv run --no-sync ty check src --exclude src/funcaway/agent.py
+          --exclude src/funcaway/worker.py --exclude src/funcaway/wire.py
       - run: uv run --no-sync pytest tests/test_project.py tests/test_types.py
 
   test:  # over SSH and in containers, which takes minutes: only for what goes to main
