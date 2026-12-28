@@ -103,7 +103,8 @@ def raises(kind, f, *a):
 
 if __name__ == "__main__":
     there, ver, flag, text = where()
-    assert there and ver == (3, 12) and flag == "on" and text == "hello\n", (there, ver, flag, text)
+    # either is right: uv may prefer one that another test had it install
+    assert there and ver in ((3, 11), (3, 12)) and flag == "on" and text == "hello\n", (there, ver, flag, text)
     first = pid()
     t = time.perf_counter()
     assert pid() == first
