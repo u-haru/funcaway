@@ -41,5 +41,8 @@ select = ["E", "F", "W", "I", "B", "UP"]
 [tool.ty.environment]
 extra-paths = ["tests"]
 
+[tool.ty.project-manager]
+script = "uv"  # check each script against its own dependencies (needs uv 0.13.2 or newer)
+
 [tool.ty.analysis]
 allowed-unresolved-imports = ["torch", "transformers"]  # installed on the server only
