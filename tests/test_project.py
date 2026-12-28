@@ -1,0 +1,293 @@
+"""What gets sent and which environment is asked for. No server needed."""
+
+import functools
+import re
+import subprocess
+import tomllib
+
+import pytest
+
+from funcaway import remote
+from funcaway.project import bundle, script_block
+
+
+def write(d, **files):
+    for name, text in files.items():
+        f = d / name.replace("__S", "/").replace("_py", ".py").replace("_toml", ".toml")
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(text)
+
+
+def sent(b):
+    return {n for n in b.src if not n.startswith(".funcaway/")}
+
+
+def test_script_sends_only_imported_files(tmp_path):
+    (tmp_path / "pkg").mkdir()
+    for n, t in {
+        "a.py": "import pkg.x, os\nfrom b import y",
+        "b.py": "import a",
+        "secret.py": "",
+        "note.txt": "",
+        "pkg/__init__.py": "",
+        "pkg/x.py": "from . import z",
+        "pkg/z.py": "",
+        "pkg/unused.py": "",
+    }.items():
+        (tmp_path / n).write_text(t)
+    assert sent(bundle(tmp_path / "a.py")) == {"a.py", "b.py", "pkg/__init__.py", "pkg/x.py", "pkg/z.py"}
+    assert "note.txt" in sent(bundle(tmp_path / "a.py", include=["*.txt"]))
+    with pytest.raises(FileNotFoundError):
+        bundle(tmp_path / "a.py", include=["*.nope"])
+
+
+def test_script_metadata_loses_funcaway_and_gains_deps(tmp_path):
+    f = tmp_path / "a.py"
+    f.write_text(
+        '# /// script\n# requires-python = ">=3.11"\n# dependencies = ["funcaway", "torch==2.10.0"]\n#\n'
+        '# [tool.uv.sources]\n# funcaway = { path = "x" }\n'
+        '# irodori-tts = { git = "https://e.x/y", rev = "1" }\n# ///\n'
+    )
+    b = bundle(f, deps=["numpy<3"])
+    out = tmp_path / "out.py"
+    out.write_bytes(b.spec["_funcaway_env.py"])
+    meta = script_block(out)
+    assert meta
+    assert meta["dependencies"] == ["numpy<3", "torch==2.10.0"]
+    assert meta["tool"]["uv"]["sources"] == {"irodori-tts": {"git": "https://e.x/y", "rev": "1"}}
+    f.write_text(f.read_text() + "x = 1\n")
+    assert bundle(f, deps=["numpy<3"]).env_id == b.env_id  # editing code keeps the environment
+    assert bundle(f, deps=["numpy<3"]).src_id != b.src_id
+
+
+def test_project(tmp_path):
+    (tmp_path / "src/app").mkdir(parents=True)
+    (tmp_path / "pyproject.toml").write_text('[project]\nname="app"\nversion="1"\ndependencies=["funcaway", "six"]\n')
+    (tmp_path / "src/app/__init__.py").write_text("")
+    (tmp_path / "src/app/job.py").write_text("from app.util import u")
+    (tmp_path / "src/app/util.py").write_text("u = 1")
+    b = bundle(tmp_path / "src/app/job.py", groups=["gpu"])
+    assert b.module == "app.job" and "--frozen" not in b.sync and "--group=gpu" in b.sync
+    assert sent(b) == {"src/app/__init__.py", "src/app/job.py", "src/app/util.py"}
+    assert tomllib.loads(b.spec["pyproject.toml"].decode())["project"]["dependencies"] == ["six"]
+    (tmp_path / "uv.lock").write_text("version = 1")
+    assert "--frozen" in bundle(tmp_path / "src/app/job.py").sync
+    with pytest.raises(ValueError):
+        bundle(tmp_path / "src/app/job.py", deps=["x"])
+
+
+def test_login_shell_sees_no_special_characters():
+    from funcaway import ssh
+
+    command = ssh("h").argv("echo 'it\\'\"$x\"!\n`id`'")[-1]
+    head, tail = """exec sh -c 'eval "$(echo """, """ | base64 -d)"'"""
+    assert command.startswith(head) and command.endswith(tail)
+    assert re.fullmatch(r"[A-Za-z0-9+/=]+", command[len(head) : -len(tail)])
+
+
+@pytest.mark.parametrize("init", [True, False])
+@pytest.mark.parametrize("block", ["", "# /// script\n# dependencies = []\n# ///\n"])
+def test_relative_imports(tmp_path, init, block):
+    (tmp_path / "app/hoge").mkdir(parents=True)
+    (tmp_path / "app/hoge/fuga.py").write_text("")
+    (tmp_path / "app/main.py").write_text(block + "from .hoge import fuga")
+    if init:
+        (tmp_path / "app/__init__.py").write_text("")
+    b = bundle(tmp_path / "app/main.py", name="app.main")
+    assert b.module == "app.main" and b.base == tmp_path
+    assert {"app/main.py", "app/hoge/fuga.py"} <= sent(b)
+
+
+PKG = (
+    '[project]\nname = "{0}"\nversion = "0.1"\ndependencies = [{1}]\n'
+    '[build-system]\nrequires = ["hatchling"]\nbuild-backend = "hatchling.build"\n'
+)
+
+
+def local_packages(d):
+    """app/a.py -> lib one (relative) -> lib two (absolute path), in a directory named like one of ours on the server"""
+    for n, deps in ("one", '"two", "six"'), ("two", ""):
+        write(
+            d,
+            **{
+                f"tmp/{n}/pyproject.toml": PKG.format(n, deps),
+                f"tmp/{n}/src/{n}/__init__.py": "V = 1\n",
+                f"tmp/{n}/.venv/x": "",
+                f"tmp/{n}/.env": "secret",
+            },
+        )
+    with (d / "tmp/one/pyproject.toml").open("a") as f:
+        f.write(f'[tool.uv.sources]\ntwo = {{ path = "{d}/tmp/two" }}\n')
+    write(
+        d,
+        **{
+            "my app/a.py": '# /// script\n# requires-python = ">=3.11"\n# dependencies = ["one"]\n# [tool.uv.sources]\n'
+            '# one = { path = "../tmp/one", editable = true }\n# ///\n'
+        },
+    )
+    return d / "my app/a.py"
+
+
+def test_local_packages(tmp_path):
+    f = local_packages(tmp_path)
+    b = bundle(f)
+    assert set(b.spec) == {
+        "my app/_funcaway_env.py",
+        *(f"tmp/{n}/{x}" for n in ("one", "two") for x in ("pyproject.toml", f"src/{n}/__init__.py")),
+    }
+    assert 'path = "../two"' in b.spec["tmp/one/pyproject.toml"].decode()
+    f.write_text(f.read_text() + "x = 1\n")
+    assert bundle(f).env_id == b.env_id
+    (tmp_path / "tmp/two/src/two/__init__.py").write_text("V = 2\n")
+    assert bundle(f).env_id != b.env_id
+    f.write_text(f.read_text().replace("tmp/one", "tmp/none"))
+    with pytest.raises(FileNotFoundError, match="none"):
+        bundle(f)
+
+
+def test_local_packages_never_point_at_the_server(tmp_path):
+    f = local_packages(tmp_path)
+    text, one = f.read_text(), tmp_path / "tmp/one"
+    (f.parent / "link").symlink_to("../tmp/two")
+    f.write_text(text.replace("../tmp/one", "link"))
+    assert "my app/link/src/two/__init__.py" in bundle(f).spec or "link/src/two/__init__.py" in bundle(f).spec
+
+    f.write_text(text.replace('["one"]', f'["one @ file://{one}"]'))
+    with pytest.raises(ValueError, match="on this machine"):
+        bundle(f)
+    f.write_text(text.replace("[tool.uv.sources]", f'[tool.uv]\n# find-links = ["{one}"]\n# [tool.uv.sources]'))
+    with pytest.raises(ValueError, match="on this machine"):
+        bundle(f)
+
+    f.write_text(text)
+    project = one / "pyproject.toml"
+    two = str(tmp_path / "tmp/two")
+    assert two in project.read_text()
+    project.write_text(project.read_text().replace(two, "\\u002f" + two[1:]))
+    with pytest.raises(ValueError, match="does not lead to a copy"):
+        bundle(f)
+
+
+def test_stacked_remotes_are_refused():
+    def outer(f):
+        return functools.wraps(f)(lambda: f())
+
+    def f(): ...
+
+    f.__qualname__ = "f"
+    inner = remote("b")(f)
+    for g in (inner, outer(inner)):
+        with pytest.raises(TypeError, match="via="):
+            remote("a")(g)
+
+
+def test_scripts_share_environments(tmp_path):
+    def env(listed, tool="", **k):
+        f = tmp_path / "a.py"
+        f.write_text(f"# /// script\n# requires-python = '>=3.12'\n# dependencies = {listed}\n{tool}# ///\n")
+        return bundle(f, **k).env_id
+
+    first = env(["numpy>=2", "six; python_version > '3'"])
+    assert first == env(["six ;python_version  > '3'", "funcaway", "numpy >= 2"])
+    assert first == env(["six; python_version > '3'"], tool="# [tool.ruff]\n# line-length = 9\n", deps=["numpy>=2"])
+    others = [
+        env(["numpy>=2.0", "six; python_version > '3'"]),
+        env(["numpy>=2", "six"]),
+        env(["numpy>=2", "six; python_version > '3'"], python="3.13"),
+        env(["numpy>=2", "six; python_version > '3'"], tool="# [tool.uv]\n# prerelease = 'allow'\n"),
+    ]
+    assert len({first, *others}) == 5
+
+
+@pytest.mark.parametrize("locked", [False, True])
+def test_projects_share_environments(tmp_path, locked):
+    text = """[project]
+name = "app"
+version = "1"
+requires-python = ">=3.12"
+dependencies = ["six"]
+[dependency-groups]
+a = ["idna"]
+b = ["iniconfig"]
+"""
+    (tmp_path / "a.py").write_text("")
+
+    def env(text, **k):
+        (tmp_path / "pyproject.toml").write_text(text)
+        if locked:
+            subprocess.run(["uv", "lock", "-q"], cwd=tmp_path, check=True)
+        return bundle(tmp_path / "a.py", **k).env_id
+
+    first = env(text, groups=["a", "b"])
+    cosmetic = text.replace('"1"', '"2"\ndescription = "x"') + "[tool.ruff]\nline-length = 9\n"
+    assert first == env(cosmetic, groups=["b", "a"])
+    assert first != env(text, groups=["a"])
+    assert first != env(text.replace('"six"', '"six<1.17"'), groups=["a", "b"])
+
+
+def test_definition_suits_the_server(tmp_path):
+    f = tmp_path / "a.py"
+    f.write_text("# /// script\n# dependencies = ['six']\n# ///\n")
+    assert 'requires-python = ">=3.11"' in bundle(f).spec["_funcaway_env.py"].decode().replace(
+        '"requires-python"', "requires-python"
+    )
+    f.write_text("")
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\nname = "app"\ndescription = "Fast 🚀 app"\ndynamic = ["version"]\nrequires-python = ">=3.9"\n'
+        'dependencies = ["six"]\n[tool.uv]\nrequired-version = "==0.1"\nenvironments = ["sys_platform != \'🚀\'"]\n'
+    )
+    meta = tomllib.loads(bundle(f).spec["pyproject.toml"].decode())
+    assert meta["project"]["version"] == "0" and meta["project"]["requires-python"] == ">=3.9,>=3.11"
+    assert (
+        meta["tool"]["uv"]["environments"] == ["sys_platform != '🚀'"] and "required-version" not in meta["tool"]["uv"]
+    )
+    (tmp_path / "pyproject.toml").write_text('[project]\nname = "app"\nversion = "1"\ndynamic = ["dependencies"]\n')
+    with pytest.raises(ValueError, match="uv lock"):
+        bundle(f)
+
+
+def test_files_that_only_look_imported(tmp_path):
+    """scripts/a.py imports the standard library and pytest, not what lies in the project's root."""
+    (tmp_path / "scripts").mkdir()
+    (tmp_path / "pyproject.toml").write_text('[project]\nname = "app"\nversion = "1"\n')
+    for n in "random", "pytest", "mine":
+        (tmp_path / f"{n}.py").write_text("")
+    f = tmp_path / "scripts/a.py"
+    f.write_text("import random, pytest, mine")
+    assert sent(bundle(f)) == {"scripts/a.py", "mine.py"}
+    with pytest.raises(ValueError, match="inside"):
+        bundle(f, include=["../x"])
+
+
+@pytest.mark.parametrize("git", [False, True])
+def test_env_files_are_not_sent(tmp_path, git):
+    f = local_packages(tmp_path)
+    if git:
+        subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    assert not [n for n in bundle(f).spec if ".env" in n.rpartition("/")[2] and "_env.py" not in n]
+
+
+def test_parent_project_as_dependency(tmp_path):
+    (tmp_path / "pyproject.toml").write_text('[project]\nname = "app"\nversion = "1"\n')
+    (tmp_path / "app.py").write_text("")
+    for where, path in ("examples/a.py", ".."), ("a.py", "."):
+        f = tmp_path / where
+        f.parent.mkdir(exist_ok=True)
+        f.write_text(
+            f"# /// script\n# dependencies = ['app']\n# [tool.uv.sources]\n# app = {{ path = '{path}' }}\n# ///\n"
+        )
+        assert {"pyproject.toml", "app.py"} <= {*bundle(f).spec}
+
+
+def test_what_the_parent_package_imports(tmp_path):
+    for name, code in (
+        ("__init__", "from . import config"),
+        ("config", "from .deep import x"),
+        ("deep", ""),
+        ("job", ""),
+    ):
+        (tmp_path / "pkg").mkdir(exist_ok=True)
+        (tmp_path / f"pkg/{name}.py").write_text(code)
+    b = bundle(tmp_path / "pkg/job.py")
+    assert sent(b) == {f"pkg/{n}.py" for n in ("__init__", "config", "deep", "job")} and b.module == "pkg.job"
+    assert bundle(tmp_path / "pkg/__init__.py").module == "pkg"
