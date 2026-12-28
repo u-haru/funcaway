@@ -2,8 +2,6 @@
 # /// script
 # requires-python = ">=3.12,<3.13"
 # dependencies = ["funcaway"]
-# [tool.uv.sources]
-# funcaway = { path = "..", editable = true }
 # ///
 """./chat.py "Why is the sky blue?" """
 

@@ -14,7 +14,7 @@ Built on [astral-sh/uv](https://github.com/astral-sh/uv/)
 import platform
 from funcaway import remote, ssh
 
-@remote(ssh("user@gpu-server", identity="~/.ssh/key"), deps=["torch"])  # installed there only
+@remote(ssh("user@gpu-server", identity="~/.ssh/key"), deps=["torch", "numpy"])  # installed there only
 def gpu():
     import torch  # everything in here runs on the server
     return platform.node(), torch.cuda.get_device_name()

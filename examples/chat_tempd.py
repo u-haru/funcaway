@@ -2,8 +2,6 @@
 # /// script
 # requires-python = ">=3.12,<3.13"
 # dependencies = ["funcaway", "tempd"]
-# [tool.uv.sources]
-# funcaway = { path = "..", editable = true }
 # ///
 """Keep the model loaded on the server between runs.
 
