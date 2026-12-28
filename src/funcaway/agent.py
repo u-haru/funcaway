@@ -14,7 +14,6 @@ Processes it leaves behind (a tempd daemon, say) do not, so those are found by t
 from __future__ import annotations
 
 import contextlib
-import fcntl
 import json
 import os
 import re
@@ -27,6 +26,9 @@ import time
 from collections.abc import Iterator
 from pathlib import Path
 from typing import NamedTuple, NoReturn
+
+if sys.platform != "win32":  # where the client only needs MARK
+    import fcntl
 
 MARK = "FUNCAWAY"
 OLDEST_UV = (0, 6)  # the first with `sync --script --active`

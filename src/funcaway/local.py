@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import posixpath
 import re
 import subprocess
 import tomllib
@@ -39,11 +40,12 @@ def _files(d: Path) -> list[Path]:
 
 
 def _relative(text: str, where: Path, paths: list[str]) -> str:
-    """Make absolute paths relative: the server has the same layout, but elsewhere."""
+    """Make absolute paths relative: the server has the same layout, but elsewhere. And it has no backslashes."""
     for p in paths:
-        if Path(p).is_absolute():
+        there = Path(os.path.relpath(p, where) if Path(p).is_absolute() else p).as_posix()
+        if Path(p).is_absolute() or (os.sep == "\\" and "\\" in p):
             for quoted in (json.dumps(p, ensure_ascii=False), f"'{p}'"):
-                text = text.replace(quoted, json.dumps(os.path.relpath(p, where), ensure_ascii=False))
+                text = text.replace(quoted, json.dumps(there, ensure_ascii=False))
     return text
 
 
@@ -79,8 +81,8 @@ def _verify(files: dict[str, bytes], specs: list[str], tops: set[str]) -> None:
                 source = package.get("source", {})
                 used += [(package["name"], source[k]) for k in ("path", "directory", "editable") if k in source]
         for n, p in used:
-            to = os.path.normpath(os.path.join(os.path.dirname(name), p))
-            if n.lower() != "funcaway" and p != "." and (os.path.isabs(p) or to not in tops):
+            to = posixpath.normpath(posixpath.join(posixpath.dirname(name), p))
+            if n.lower() != "funcaway" and p != "." and (posixpath.isabs(p) or to not in tops):
                 raise ValueError(f"{name}: {n} = {{ path = {p!r} }} does not lead to a copy we send")
 
 

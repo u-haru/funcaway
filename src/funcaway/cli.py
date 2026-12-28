@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import importlib
 import importlib.util
 import os
@@ -13,7 +14,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from . import api, server
-from .connection import Connection, parse, ssh
+from .connection import OWN_GROUP, Connection, parse, ssh
 from .project import bundle, script_block
 
 HOST = "user@host, a name from ~/.ssh/config, docker:container or podman:container"
@@ -75,11 +76,15 @@ def _run(c: Connection, a) -> int:
     # program that we are gone, so stop it by hand.
     tty = sys.stdin.isatty() and sys.stdout.isatty()
     script = server.start(c, b, argv, label, "tty" if tty else "plain")
-    for s in (signal.SIGTERM, signal.SIGHUP):
-        signal.signal(s, lambda n, _: sys.exit(128 + n))
-    # Own session without a terminal: Ctrl-C must not end the connection before we have found the program.
-    p = subprocess.Popen(c.argv(script, tty), start_new_session=not tty)
+    for name in ("SIGTERM", "SIGHUP"):  # Windows has no SIGHUP
+        if s := getattr(signal, name, None):
+            signal.signal(s, lambda n, _: sys.exit(128 + n))
+    # Without a terminal, Ctrl-C must not end the connection before we have found the program.
+    p = subprocess.Popen(c.argv(script, tty), start_new_session=not tty, creationflags=0 if tty else OWN_GROUP)
     try:
+        while sys.platform == "win32" and p.poll() is None:  # there Ctrl-C does not end a wait
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                p.wait(0.2)
         return p.wait()
     except BaseException as e:
         server.stop(c, labels=[label], attached=True)  # not the daemons it may have started

@@ -5,6 +5,7 @@ import re
 import subprocess
 import sys
 import tomllib
+from pathlib import Path
 
 import pytest
 
@@ -118,7 +119,7 @@ def local_packages(d):
             },
         )
     with (d / "tmp/one/pyproject.toml").open("a") as f:
-        f.write(f'[tool.uv.sources]\ntwo = {{ path = "{d}/tmp/two" }}\n')
+        f.write(f'[tool.uv.sources]\ntwo = {{ path = "{d.as_posix()}/tmp/two" }}\n')
     write(
         d,
         **{
@@ -149,22 +150,24 @@ def test_local_packages(tmp_path):
 def test_local_packages_never_point_at_the_server(tmp_path):
     f = local_packages(tmp_path)
     text, one = f.read_text(), tmp_path / "tmp/one"
-    (f.parent / "link").symlink_to("../tmp/two")
+    (f.parent / "link").symlink_to(Path("../tmp/two"), target_is_directory=True)
     f.write_text(text.replace("../tmp/one", "link"))
     assert "my app/link/src/two/__init__.py" in bundle(f).spec or "link/src/two/__init__.py" in bundle(f).spec
 
-    f.write_text(text.replace('["one"]', f'["one @ file://{one}"]'))
+    f.write_text(text.replace('["one"]', f'["one @ file://{one.as_posix()}"]'))
     with pytest.raises(ValueError, match="on this machine"):
         bundle(f)
-    f.write_text(text.replace("[tool.uv.sources]", f'[tool.uv]\n# find-links = ["{one}"]\n# [tool.uv.sources]'))
+    f.write_text(
+        text.replace("[tool.uv.sources]", f'[tool.uv]\n# find-links = ["{one.as_posix()}"]\n# [tool.uv.sources]')
+    )
     with pytest.raises(ValueError, match="on this machine"):
         bundle(f)
 
     f.write_text(text)
     project = one / "pyproject.toml"
-    two = str(tmp_path / "tmp/two")
+    two = (tmp_path / "tmp/two").as_posix()
     assert two in project.read_text()
-    project.write_text(project.read_text().replace(two, "\\u002f" + two[1:]))
+    project.write_text(project.read_text().replace(two, f"\\u{ord(two[0]):04x}" + two[1:]))
     with pytest.raises(ValueError, match="does not lead to a copy"):
         bundle(f)
 
@@ -235,7 +238,8 @@ def test_definition_suits_the_server(tmp_path):
     f.write_text("")
     (tmp_path / "pyproject.toml").write_text(
         '[project]\nname = "app"\ndescription = "Fast 🚀 app"\ndynamic = ["version"]\nrequires-python = ">=3.9"\n'
-        'dependencies = ["six"]\n[tool.uv]\nrequired-version = "==0.1"\nenvironments = ["sys_platform != \'🚀\'"]\n'
+        'dependencies = ["six"]\n[tool.uv]\nrequired-version = "==0.1"\nenvironments = ["sys_platform != \'🚀\'"]\n',
+        encoding="utf-8",
     )
     meta = tomllib.loads(bundle(f).spec["pyproject.toml"].decode())
     assert meta["project"]["version"] == "0" and meta["project"]["requires-python"] == ">=3.9,>=3.11"
@@ -296,9 +300,9 @@ def test_what_the_parent_package_imports(tmp_path):
 
 def isolated(tmp_path, code):
     f = tmp_path / "iso.py"
-    f.write_text("from funcaway import remote\nimport os\nOUT = 1\n" + code)
+    f.write_text("from funcaway import remote\nimport os\nOUT = 1\n" + code, encoding="utf-8")
     names: dict = {"__name__": "iso"}
-    exec(compile(f.read_text(), str(f), "exec"), names)
+    exec(compile(f.read_text(encoding="utf-8"), str(f), "exec"), names)
     return names["f"]._target.bundle(None)
 
 
@@ -535,6 +539,7 @@ asyncio.run(main())
 try:
     with exits.local(): time.sleep(0.1)
 except BaseException as e: print("ended", type(e).__name__)
+if not hasattr(os, 'fork'): sys.exit()  # Windows
 with inner.local():
     if not (pid := os.fork()):
         with inner.local() as x: assert x == 42
@@ -547,3 +552,15 @@ def test_local_context_managers_do_not_hang(tmp_path):
     (tmp_path / "a.py").write_text(LOCAL)
     p = subprocess.run([sys.executable, "a.py"], cwd=tmp_path, capture_output=True, text=True, timeout=10)
     assert p.returncode == 0 and "ended" in p.stdout, p.stdout + p.stderr
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="only Windows has backslashes in paths")
+def test_backslashes_do_not_reach_the_server(tmp_path):
+    f = local_packages(tmp_path)
+    f.write_text(f.read_text().replace('"../tmp/one"', "'..\\tmp\\one'"))
+    project = tmp_path / "tmp/one/pyproject.toml"
+    two = tmp_path / "tmp/two"
+    project.write_text(project.read_text().replace(f'"{two.as_posix()}"', f"'{two}'"))
+    b = bundle(f)
+    assert '"../tmp/one"' in b.spec["my app/_funcaway_env.py"].decode()
+    assert 'path = "../two"' in b.spec["tmp/one/pyproject.toml"].decode()

@@ -131,6 +131,7 @@ with serve() as port:  # or async with
 - Arguments and return values must be picklable, and are rebuilt with the packages of the other side. Return `tensor.cpu()`, or plain types if you do not have torch here.
 - Dependencies come from the script's `# /// script` block or the nearest `pyproject.toml`, and from the lock file if there is one. Packages with `path = ` in `[tool.uv.sources]` are sent too.
 - On the server every `@remote` function just runs where it is called, whatever host its decorator names.
+- You can call from Windows, but the server must run Linux.
 - Files written on the server stay there.
 - An `isolated` function must import what it uses itself, and cannot use anything else from the script.
 - An exception inside a `with` block is not passed to the function on the server, which only runs its `finally`.

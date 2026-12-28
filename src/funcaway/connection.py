@@ -6,9 +6,13 @@ import base64
 import os
 import shlex
 import subprocess
+import sys
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import ClassVar
+
+# For Popen on Windows, what start_new_session is elsewhere: Ctrl-C in our terminal does not reach the process.
+OWN_GROUP: int = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -78,7 +82,8 @@ class ssh(Connection):
         if self.via:
             # ssh replaces %h and %p in this, and %% by %. Unlike with -J, the options here apply to that server too.
             hop = [a.replace("%", "%%") for a in (*self.via._options(), "--", self.via.host)]
-            o += ["-o", "ProxyCommand=" + shlex.join(["ssh", "-W", "[%h]:%p", *hop])]
+            join = subprocess.list2cmdline if sys.platform == "win32" else shlex.join  # there no shell runs it
+            o += ["-o", "ProxyCommand=" + join(["ssh", "-W", "[%h]:%p", *hop])]
         return o
 
     def argv(self, script: str, tty: bool = False) -> list[str]:

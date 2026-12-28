@@ -10,6 +10,7 @@ import importlib
 import inspect
 import itertools
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -20,7 +21,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Generic, ParamSpec, Protocol, TypeVar, cast, overload
 
 from . import aio, wire
-from .connection import Connection, parse
+from .connection import OWN_GROUP, Connection, parse
 
 if TYPE_CHECKING:
     from contextlib import _AsyncGeneratorContextManager, _GeneratorContextManager
@@ -50,9 +51,13 @@ class _Worker:
         self.bundle, self.host = bundle, target.name
         script = server.start(target, bundle, ["-P", "-m", "funcaway.worker"], bundle.label)
         for _ in range(6):
-            # Own session: Ctrl-C must reach us, not kill that process behind our back.
+            # Ctrl-C must reach us, not kill that process behind our back.
             self.proc = subprocess.Popen(
-                target.argv(script), stdin=subprocess.PIPE, stdout=subprocess.PIPE, start_new_session=True
+                target.argv(script),
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                start_new_session=True,
+                creationflags=OWN_GROUP,
             )
             assert self.proc.stdout
             try:
@@ -145,7 +150,9 @@ class _Worker:
             raise RemoteError(wire.explain("the arguments on the server", reason, wire.versions(packages), there))
         if meta[0] == "stream":
             return _Stream(self, meta[2])
-        text = meta[2].replace(self.remote_base, str(self.bundle.base))
+        # Files there as files here, with the separators used here.
+        there = re.escape(self.remote_base) + r'/([^"\n]*)'
+        text = re.sub(there, lambda m: str(self.bundle.base / m[1]), meta[2])
         try:
             error = wire.loads(parts)
         except Exception:
@@ -156,6 +163,9 @@ class _Worker:
 
     def wait(self, fut):
         try:
+            while sys.platform == "win32" and not fut.done():  # there Ctrl-C does not end a wait
+                with contextlib.suppress(TimeoutError):
+                    fut.exception(0.2)
             return fut.result()
         except KeyboardInterrupt:
             self.close()  # the only way to interrupt arbitrary code over there
@@ -236,7 +246,8 @@ def _forget():  # a forked child must not write into its parent's connections
     _connecting.clear()
 
 
-os.register_at_fork(after_in_child=_forget)
+if hasattr(os, "register_at_fork"):  # not on Windows
+    os.register_at_fork(after_in_child=_forget)
 
 
 def _main_file() -> Path | None:
