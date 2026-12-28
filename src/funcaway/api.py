@@ -186,13 +186,26 @@ class _Stream(Iterator):
         raise StopIteration
 
     def close(self) -> None:
+        """Have the server close the generator, without waiting for it. Later calls run after that."""
+        if self._abandon():
+            try:
+                self._worker._send(("ping",))  # sends what is abandoned first
+            except (OSError, ValueError):
+                pass  # the worker is gone, and the generator with it
+            except BaseException:  # Ctrl-C, as in request()
+                self._worker.close()
+                raise
+
+    def _abandon(self) -> bool:
         # Do not send anything here: the garbage collector can get us here at any moment, even while this very
         # thread sends something. Nor is it for a forked child to close its parent's stream.
-        if self._open and os.getpid() == self._pid:
+        mine = self._open and os.getpid() == self._pid
+        if mine:
             self._worker.abandoned.append(self._sid)
         self._open = False
+        return mine
 
-    __del__ = close
+    __del__ = _abandon
 
 
 _workers: dict[tuple, _Worker] = {}

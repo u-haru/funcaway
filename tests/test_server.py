@@ -496,6 +496,27 @@ if __name__ == "__main__":
     assert run_py(f).stdout == "OK\n"
 
 
+def test_closing_a_stream_does_not_wait_for_the_next_ping(tmp_path):
+    f = remote_script(
+        tmp_path / "close.py",
+        """done = []
+@there
+def gen():
+    try: yield 1
+    finally: done.append(1)
+if __name__ == "__main__":
+    g = gen(); next(g)
+    sent = []
+    send = wire.send
+    wire.send = lambda f, meta, *a: (sent.append(meta[0]), send(f, meta, *a))
+    g.close(); g.close()
+    assert sent == ["close", "ping"], sent
+    print("OK")
+""",
+    )
+    assert run_py(f).stdout == "OK\n"
+
+
 def test_executables_stay_executable(tmp, tmp_path):
     (tmp_path / "x.sh").write_text("#!/bin/sh\necho hi\n")
     (tmp_path / "x.sh").chmod(0o755)
