@@ -1,6 +1,6 @@
 [project]
 name = "funcaway"
-version = "0.1.0"
+version = "0.1.1"
 description = "Run Python functions, modules and scripts on another machine, over SSH or in a container"
 readme = "README.md"
 license = "MIT"
