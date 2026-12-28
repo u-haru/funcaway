@@ -53,6 +53,15 @@ from funcaway import docker, podman, remote, ssh
 @remote(podman("name"))
 ```
 
+To choose the host when you call, use `on`:
+
+```python
+@remote  # or @remote(deps=[...]), or with a default host
+def ask(prompt): ...
+
+ask.on("user@gpu-server")("hi")
+```
+
 To go through a server, use `via` (`--via` for commands), or `ProxyJump` in `~/.ssh/config`:
 
 ```python

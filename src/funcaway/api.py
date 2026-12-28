@@ -3,6 +3,7 @@ from __future__ import annotations
 import atexit
 import collections
 import contextlib
+import copy
 import functools
 import importlib
 import inspect
@@ -15,7 +16,7 @@ import types
 from collections.abc import Callable, Iterator
 from concurrent.futures import Future
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Generic, ParamSpec, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Generic, ParamSpec, TypeVar, cast, overload
 
 from . import wire
 from .connection import Connection, parse
@@ -236,7 +237,10 @@ _targets: list[_Target] | None = None  # `funcaway setup` collects here what a s
 
 
 class _Target:
-    """Connects on first use. Calls with the same target and options share one worker."""
+    """Connects on first use. Calls with the same target and options share one worker.
+
+    Without a target it only holds the options, for `on` to complete.
+    """
 
     def __init__(self, target, file: Path | None, local_name: str | None, modules=(), env=None, **options):
         if isinstance(target, str):
@@ -250,6 +254,14 @@ class _Target:
         self.key = (target, file, modules, tuple(sorted(self.env.items())), tuple(sorted(self.options.items())))
         if _targets is not None:
             _targets.append(self)
+
+    def on(self, target: Connection | str) -> _Target:
+        t = copy.copy(self)
+        t.connection = parse(target) if isinstance(target, str) else target
+        t.key = (t.connection, *self.key[1:])
+        if _targets is not None:
+            _targets.append(t)
+        return t
 
     def bundle(self, main: Path | None) -> Bundle:
         from .project import bundle
@@ -306,60 +318,103 @@ class Remote(Generic[P, R]):
         functools.update_wrapper(self, f)
         self._name = _qualname(f)
         self._f, self._target = f, target  # no target: we are on the server, so just run it
+        self._bound: tuple = ()  # the object, for a method
+        self._made: tuple | None = None  # how to get this from the function that the module has
+
+    def _there(self) -> _Target | None:
+        if self._target is not None and self._target.connection is None:
+            raise TypeError(f"{self._name}: @remote names no host; choose one with {self._name}.on(host)")
+        return self._target
 
     def __call__(self, *args: P.args, **kwargs: P.kwargs) -> R:
+        target = self._there()
+        if target is None:
+            return self.local(*args, **kwargs)
+        return cast(R, target.call(None, self._name, (*self._bound, *args), kwargs))
+
+    def on(self, target: Connection | str) -> Remote[P, R]:
+        """The same function with the same options, but running on `target`. This one does not change."""
         if self._target is None:
-            return self._f(*args, **kwargs)
-        return cast(R, self._target.call(None, self._name, args, kwargs))
+            return self
+        new = copy.copy(self)
+        new._target, new._made = self._target.on(target), (Remote.on, (self, target))
+        return new
 
     def submit(self, *args: P.args, **kwargs: P.kwargs) -> Future[R]:
         """Start the call without waiting for it. The worker runs calls one after another."""
-        if self._target is not None:
-            return _chain(*self._target.submit(None, self._name, args, kwargs))
+        target = self._there()
+        if target is not None:
+            return _chain(*target.submit(None, self._name, (*self._bound, *args), kwargs))
         fut: Future[R] = Future()
         try:
-            fut.set_result(self._f(*args, **kwargs))
+            fut.set_result(self.local(*args, **kwargs))
         except Exception as e:
             fut.set_exception(e)
         return fut
 
     def local(self, *args: P.args, **kwargs: P.kwargs) -> R:
         """Run it on this machine."""
-        return self._f(*args, **kwargs)
+        return cast(Any, self._f)(*self._bound, *args, **kwargs)
 
     def stop(self) -> bool:
         """Stop everything this function's file has running on the server, whichever client started it.
 
         Returns False if there was nothing. The next call starts afresh.
         """
-        if self._target is None:
+        target = self._there()
+        if target is None:
             return False
         from . import server
 
-        mine = [_workers.pop(k, None) for k in [*_workers] if k[:2] == self._target.key[:2]]
+        mine = [_workers.pop(k, None) for k in [*_workers] if k[:2] == target.key[:2]]
         for c in mine:
             if c:
                 c.close()
-        rest = server.stop(self._target.connection, labels=[str(self._target.file)])
+        rest = server.stop(target.connection, labels=[str(target.file)])
         return bool(mine or rest)
 
-    def __get__(self, obj, owner=None):  # methods
-        return self if obj is None else types.MethodType(self, obj)
+    @overload
+    def __get__(self, obj: None, owner: Any = None) -> Remote[P, R]: ...
+    @overload
+    def __get__(self, obj: object, owner: Any = None) -> Remote[..., R]: ...
 
-    def __reduce__(self):  # pickle by name, like any function
-        return self._name
+    def __get__(self, obj, owner=None) -> Any:  # methods
+        if obj is None:
+            return self
+        new = copy.copy(self)
+        new._bound, new._made = (obj,), (Remote.__get__, (self, obj))
+        new.__dict__["__wrapped__"] = types.MethodType(self._f, obj)  # for inspect.signature
+        return new
+
+    def __copy__(self) -> Remote[P, R]:
+        new = object.__new__(type(self))
+        new.__dict__.update(self.__dict__)
+        return new
+
+    def __reduce__(self) -> Any:  # pickle by name, like any function
+        return self._made or self._name
 
 
+@overload
+def remote(target: Callable[P, R], /) -> Remote[P, R]: ...
+
+
+@overload
 def remote(
-    target: Connection | str,
+    target: Connection | str | None = None,
     *,
     deps=(),
     groups=(),
     include=(),
     python: str | None = None,
     env: dict[str, Any] | None = None,
-) -> Callable[[Callable[P, R]], Remote[P, R]]:
+) -> Callable[[Callable[P, R]], Remote[P, R]]: ...
+
+
+def remote(target: Any = None, *, deps=(), groups=(), include=(), python=None, env=None) -> Any:
     """Make a function run on `target`. The rest of the script stays on this machine.
+
+    Without a target, as in `@remote` or `@remote(deps=[...])`, choose one for each call: `f.on("user@host")(x)`.
 
     deps     extra packages for the server only, for scripts without a lock file
     groups   dependency groups from pyproject.toml to install on the server
@@ -367,7 +422,8 @@ def remote(
     python   Python version for the server, if the script or project should not decide
     env      environment variables, set before the script is loaded
 
-    The function gains `.submit(...)`, which returns a Future, `.local(...)`, which runs it here, and `.stop()`.
+    The function gains `.on(target)`, which returns it for another target, `.submit(...)`, which returns a Future,
+    `.local(...)`, which runs it here, and `.stop()`.
     """
 
     def decorate(f: Callable[P, R]) -> Remote[P, R]:
@@ -389,6 +445,9 @@ def remote(
             f, _Target(target, file, f.__module__, deps=deps, groups=groups, include=include, python=python, env=env)
         )
 
+    if callable(target):  # a bare @remote
+        f, target = target, None
+        return decorate(f)
     return decorate
 
 

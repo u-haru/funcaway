@@ -3,10 +3,10 @@
 # requires-python = ">=3.12,<3.13"
 # dependencies = ["funcaway"]
 # ///
-"""./chat.py "Why is the sky blue?" """
+"""./chat.py --host user@gpu-server "Why is the sky blue?" """
 
+import argparse
 import functools
-import sys
 
 from funcaway import remote
 
@@ -18,7 +18,7 @@ def model():
     return pipeline("text-generation", model="Qwen/Qwen2.5-1.5B-Instruct", device_map="cuda")
 
 
-@remote("gpu-server", deps=["transformers", "torch", "accelerate"])  # installed on the server only
+@remote(deps=["transformers", "torch", "accelerate"])  # installed on the server only
 def ask(prompt: str):
     from threading import Thread
 
@@ -32,6 +32,10 @@ def ask(prompt: str):
 
 
 if __name__ == "__main__":  # required
-    for text in ask(sys.argv[1]):
+    p = argparse.ArgumentParser()
+    p.add_argument("--host", required=True)
+    p.add_argument("prompt")
+    a = p.parse_args()
+    for text in ask.on(a.host)(a.prompt):
         print(text, end="", flush=True)
     print()

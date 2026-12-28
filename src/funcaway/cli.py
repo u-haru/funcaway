@@ -59,7 +59,9 @@ def _setup(a) -> None:
         api._targets = None
     if not found:
         sys.exit(f"funcaway: nothing in {a.target} uses @remote; name a host to prepare it for `funcaway run`")
-    for t in {t.key: t for t in found}.values():
+    if any(t.connection is None for t in found):
+        server.log("skipping functions whose @remote names no host")
+    for t in {t.key: t for t in found if t.connection is not None}.values():
         server.prepare(t.connection, t.bundle(file))
         server.log(f"{t.connection.name}: ready")
 

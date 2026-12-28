@@ -291,3 +291,29 @@ def test_what_the_parent_package_imports(tmp_path):
     b = bundle(tmp_path / "pkg/job.py")
     assert sent(b) == {f"pkg/{n}.py" for n in ("__init__", "config", "deep", "job")} and b.module == "pkg.job"
     assert bundle(tmp_path / "pkg/__init__.py").module == "pkg"
+
+
+@remote
+def here(x):
+    return x
+
+
+class Thing:
+    @remote("host")
+    def method(self, x) -> tuple:
+        """Doc."""
+        return self, x
+
+
+def test_what_on_returns_can_be_pickled():
+    import inspect
+    import pickle
+
+    f = pickle.loads(pickle.dumps(here.on("other")))
+    assert f._made == (type(here).on, (here, "other")) and f.local(1) == 1
+    assert pickle.loads(pickle.dumps(here)) is here
+    m = pickle.loads(pickle.dumps(Thing().method.on("other")))
+    thing, x = m.local(3)
+    assert isinstance(thing, Thing) and x == 3 and m._target.connection.name == "other"
+    assert [*inspect.signature(m).parameters] == ["x"] and m.__doc__ == "Doc."
+    assert Thing.method.local(thing, 2) == (thing, 2)

@@ -392,6 +392,58 @@ def test_setup_explains(tmp_path):
     assert "exits when imported" in cli("setup", "a.py", cwd=tmp_path).stderr
 
 
+def test_setup_skips_functions_without_a_host(tmp_path):
+    (tmp_path / "a.py").write_text("from funcaway import remote\n@remote\ndef f(): pass\n")
+    p = cli("setup", "a.py", cwd=tmp_path)
+    assert p.returncode == 0 and "names no host" in p.stderr, p.stderr
+
+
+def test_host_chosen_at_the_call(tmp_path):
+    f = tmp_path / "on.py"
+    f.write_text(f"""
+import os
+from funcaway import remote, ssh
+box = ssh({HOST!r}, identity={KEY!r})
+@remote
+def bare(): return "FUNCAWAY_WORKER" in os.environ, os.getpid()
+@remote()
+def pid(): return bare()[1]  # on the server it just runs, and so does what on() returns
+@remote(env={{"FLAG": "on"}})
+def flag(): return os.environ["FLAG"], pid.on("elsewhere")() == os.getpid()
+@remote("no-such-host.invalid")
+def count(n): yield from range(n)
+
+class C:
+    def __init__(self, a): self.a = a
+    @remote
+    def plus(self, x): return self.a + x, "FUNCAWAY_WORKER" in os.environ
+    @remote(box)
+    def later(self, x): return self.a * x
+
+if __name__ == "__main__":
+    there, first = bare.on(box)()
+    assert there and first != os.getpid()
+    assert pid.on(box)() == pid.on(box).submit().result() == first  # one worker
+    assert flag.on(box)() == ("on", True)
+    assert list(count.on(box)(3)) == [0, 1, 2]
+    assert bare.local() == (False, os.getpid())
+    for f in bare, bare.submit, bare.stop:
+        try:
+            f()
+        except TypeError as e:
+            assert "bare.on(host)" in str(e)
+        else:
+            raise AssertionError(f)
+    c = C(5)
+    assert c.plus.on(box)(1) == c.plus.on(box).submit(1).result() == (6, True)
+    assert c.plus.local(1) == (6, False) and C.plus.on(box)(c, 2) == (7, True)
+    assert c.later(3) == c.later.submit(3).result() == 15
+    assert bare.on(box).stop() and pid.on(box)() != first
+    print("OK")
+""")
+    assert run_py(f).stdout == "OK\n"
+
+
 def remote_script(path, body, options=""):
     path.write_text(
         "import gc, os, signal, subprocess, sys, time\nfrom funcaway import api, remote, ssh, wire\n"
