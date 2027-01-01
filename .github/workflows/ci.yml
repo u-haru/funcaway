@@ -24,7 +24,7 @@ jobs:
       - run: uv run --no-sync ruff format --check
       - run: uv run --no-sync ty check
       - run: uvx --from shellcheck-py shellcheck -s sh src/funcaway/boot.sh
-      - run: uv run --no-sync pytest tests/test_project.py tests/test_types.py
+      - run: uv run --no-sync pytest tests/test_project.py tests/test_types.py tests/test_files.py
 
   windows:  # only as the machine that calls
     runs-on: windows-latest

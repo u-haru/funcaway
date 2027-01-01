@@ -8,6 +8,7 @@ import sys
 import time
 import uuid
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -962,3 +963,34 @@ def test_package_inside_a_namespace(tmp_path):
     f = tmp_path / "main.py"
     f.write_text("from acme.tasks import f\nprint(f(), f.__module__)")
     assert run_py(f).stdout == "8 acme.tasks\n"
+
+
+def test_files(tmp):
+    from funcaway import remote_open, ssh
+
+    c, data = ssh(HOST, identity=KEY), os.urandom(20_000_000)
+    for name in ("a", "日本 語", "a'b$(id)\n\\c"):
+        with remote_open(c, f"{tmp[1]}/{name}", "wb") as f:
+            f.write(data)
+        with remote_open(c, f"{tmp[1]}/{name}") as f:
+            assert f.read() == data
+    with pytest.raises(FileNotFoundError):
+        remote_open(c, tmp[1] + "/nope")
+    with pytest.raises(ConnectionError):
+        remote_open(ssh("127.0.0.1", port=1), "/etc/passwd")
+
+    # the connection breaks: an error, and the old file stays
+    f: Any = remote_open(c, tmp[1] + "/a", "wb")
+    with pytest.raises(ConnectionError), f:
+        f.write(b"x" * 5_000_000)
+        f._remote.proc.kill()
+        f._remote.proc.wait()
+    time.sleep(0.5)
+    assert ".funcaway." not in c.run(f"ls -A {tmp[1]}")
+    with remote_open(c, tmp[1] + "/a") as f:
+        assert f.read(10) == data[:10]
+        raw: Any = f.raw
+        raw._remote.proc.kill()
+        with pytest.raises(ConnectionError):
+            while f.read(1 << 20):
+                pass

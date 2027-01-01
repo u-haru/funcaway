@@ -14,14 +14,19 @@ Processes it leaves behind (a tempd daemon, say) do not, so those are found by t
 from __future__ import annotations
 
 import contextlib
+import errno
 import json
 import os
 import re
 import shutil
 import signal
+import stat
+import struct
 import subprocess
 import sys
 import tarfile
+import tempfile
+import threading
 import time
 from collections.abc import Iterator
 from pathlib import Path
@@ -31,6 +36,7 @@ if sys.platform != "win32":  # where the client only needs MARK
     import fcntl
 
 MARK = "FUNCAWAY"
+LENGTH = struct.Struct("!Q")  # before each chunk of a file
 OLDEST_UV = (0, 6)  # the first with `sync --script --active`
 OLDEST_PYTHON = (3, 11)
 
@@ -205,6 +211,91 @@ def check_uv(uv: str, own: bool) -> None:
         need(f"uv {os.uname().machine}")
 
 
+# Files, for files.py
+
+
+def tell(what: str) -> None:
+    print(f"\n{MARK} {what}", flush=True)
+
+
+def leave_with_client() -> None:
+    """In a container nothing else tells us that the client is gone, and we could wait forever to send it more."""
+    while os.read(0, 1 << 16):
+        pass
+    os._exit(0)
+
+
+def read_file(path: str) -> None:
+    threading.Thread(target=leave_with_client, daemon=True).start()
+    with open(os.path.expanduser(path), "rb") as f:
+        tell("ready")
+        out = sys.stdout.buffer
+        while True:
+            try:
+                chunk = f.read(1 << 20)
+            except OSError as e:  # in the middle of the content: only its missing end can tell the client
+                fail(f"{path}: {e.strerror}")
+            out.write(LENGTH.pack(len(chunk)))
+            out.write(chunk)
+            if not chunk:
+                break
+        out.flush()
+
+
+def write_file(path: str) -> None:
+    """Write beside the old file, or the one a link leads to, and replace that when everything is there."""
+    path = os.path.expanduser(path)
+    try:
+        old = os.stat(path)
+    except FileNotFoundError:
+        if os.path.islink(path):  # to nothing
+            raise
+        os.stat(os.path.dirname(path) or ".")  # realpath would accept missing/../file
+        old = None
+    target = Path(os.path.realpath(path))
+    if path.endswith("/") or (old and stat.S_ISDIR(old.st_mode)):
+        raise IsADirectoryError(errno.EISDIR, path)
+    if old and not stat.S_ISREG(old.st_mode):
+        raise OSError(errno.EINVAL, path)
+    if old and not os.access(target, os.W_OK):
+        raise PermissionError(errno.EACCES, path)
+    umask = os.umask(0o077)
+    fd, name = tempfile.mkstemp(prefix=".funcaway.", dir=target.parent)  # which only we can read
+    try:
+        with open(fd, "wb") as f:
+            tell("ready")
+            inp = sys.stdin.buffer
+            while True:
+                length = inp.read(LENGTH.size)
+                if len(length) < LENGTH.size:
+                    return  # the client gave up or is gone
+                (left,) = LENGTH.unpack(length)
+                if not left:
+                    break
+                while left:
+                    if not (chunk := inp.read(min(left, 1 << 20))):
+                        return
+                    f.write(chunk)
+                    left -= len(chunk)
+        if old:
+            with contextlib.suppress(PermissionError):  # only root can
+                os.chown(name, old.st_uid, old.st_gid)
+        os.chmod(name, old.st_mode & 0o777 if old else 0o666 & ~umask)
+        os.replace(name, target)
+        tell("done")
+    finally:
+        Path(name).unlink(missing_ok=True)
+
+
+def file(do: str, path: str) -> None:
+    try:
+        read_file(path) if do == "read" else write_file(path)
+    except BrokenPipeError:
+        os._exit(1)  # the client is gone; Python would complain that it cannot flush
+    except OSError as e:
+        tell(f"error {errno.errorcode.get(e.errno or 0, 'EIO')}")
+
+
 # Processes
 
 
@@ -343,6 +434,8 @@ def main() -> None:
     try:
         if do == "start":
             start(base, **request)
+        elif do in ("read", "write"):
+            file(do, **request)
         elif do == "sources":
             update_sources(base / "src" / request["src"], request["src_id"])
         elif do == "build":

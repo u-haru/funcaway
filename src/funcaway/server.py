@@ -45,12 +45,21 @@ def start(c: Connection, b: Bundle, argv: list[str], label: str, mode: str = "wo
     )
 
 
+def file(c: Connection, do: str, path: str) -> str:
+    """A shell script that reads or writes a file, as files.py expects it."""
+    return _agent(c, do, path=path)
+
+
+def send_uv(c: Connection, arch: str) -> None:
+    log(f"{c.name}: sending uv {UV}")
+    c.run(_boot(c, "receive"), _uv(arch))
+
+
 def provide(c: Connection, b: Bundle, need: list[str]) -> None:
     """Install the one thing `start` said was missing."""
     t = time.time()
     if need[0] == "uv":
-        log(f"{c.name}: sending uv {UV}")
-        c.run(_boot(c, "receive"), _uv(need[1]))
+        send_uv(c, need[1])
     elif need[0] == "src":
         c.run(_agent(c, "sources", src=b.src_dir, src_id=b.src_id), tar(b.src, b.executable))
     else:

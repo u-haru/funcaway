@@ -109,6 +109,18 @@ ask.local(x)   # run it here
 ask.stop()     # stop what this file has running on the server
 ```
 
+## Files
+
+```python
+import shutil
+from funcaway import remote_open
+
+with remote_open("user@gpu-server", "/data/model.safetensors", "rb") as src, open("model.safetensors", "wb") as dst:
+    shutil.copyfileobj(src, dst)
+```
+
+`"wb"` writes. The file appears at the end of the `with` block, and not at all if that fails.
+
 ## Context managers
 
 ```python

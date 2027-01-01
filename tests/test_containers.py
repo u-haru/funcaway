@@ -5,11 +5,12 @@ import signal
 import subprocess
 import sys
 import time
+import uuid
 from pathlib import Path
 
 import pytest
 
-from funcaway import docker, podman, ssh
+from funcaway import docker, podman, remote_open, ssh
 from funcaway.connection import parse
 
 HOSTS = os.environ.get("FUNCAWAY_TEST_CONTAINERS", "").split()
@@ -119,3 +120,19 @@ def test_missing_container(host):
     p = cli("ps", host + "-nope")
     assert p.returncode == 1 and "Traceback" not in p.stderr and "nope" in p.stderr
     assert cli("ps", "-p", "1", host).returncode == 2
+
+
+@pytest.mark.parametrize("host", HOSTS)
+def test_files(host):
+    path, data = f"/tmp/funcaway-test-{uuid.uuid4().hex[:8]}", os.urandom(3_000_000)
+    with remote_open(host, path, "wb") as f:
+        f.write(data)
+    with remote_open(host, path) as f:
+        assert f.read() == data
+    with remote_open(host, "/dev/zero") as f:
+        assert f.read(5) == bytes(5)
+    time.sleep(1)
+    assert "/dev/zero" not in parse(host).run("ls -l /proc/[0-9]*/fd 2>/dev/null")  # nobody goes on reading it
+    with pytest.raises(FileNotFoundError):
+        remote_open(host, path + "-nope")
+    parse(host).run(f"rm {path}")
